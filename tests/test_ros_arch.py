@@ -68,6 +68,21 @@ class RosArchTest(unittest.TestCase):
                     for command in calls:
                         self.assertIn("ros-humble-{}:{}".format(kind, arch), command)
 
+    @patch.object(ros.RosVersions, "install_depend")
+    @patch.object(ros.AdUtils, "show")
+    def test_auto_install_noninteractive_after_sudo(self, show, install_depend):
+        for code in (1, 2):
+            with patch.object(ros, "CmdTask") as cmd:
+                cmd.return_value.run.side_effect = [
+                    None, (100, [], ["--fix-missing"]), (0, [], []),
+                    (100, [], ["--fix-broken install"]), (0, [], []), (0, [], []),
+                ]
+                ros.Tool().install_ros_packages("foxy", code, {"foxy": "ros-foxy-ros-base"}, auto=True)
+                installs = [c[0][0] for c in cmd.call_args_list if " install " in c[0][0]]
+                self.assertEqual(len(installs), 5)
+                for command in installs:
+                    self.assertTrue(command.startswith("sudo env DEBIAN_FRONTEND=noninteractive apt "), command)
+
     def test_welcome_colors(self):
         output = io.StringIO()
         scenes = {"welcome": {"lines": ["小铺 https://example.org 文字", "公众号"]}}

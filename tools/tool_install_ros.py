@@ -987,7 +987,9 @@ class Tool(BaseTool):
         package = dic_base[install_version] if code == 2 else RosVersions.get_desktop_version(install_version)
         target = "{}:{}".format(package, osarch)
         install_tool = "aptitude"
-        install_tool_apt = "apt"
+        # sudo 默认会清掉外层的 DEBIAN_FRONTEND。小白模式下让 debconf
+        # 使用默认值，避免 keyboard-configuration 等依赖等待终端输入。
+        install_tool_apt = "env DEBIAN_FRONTEND=noninteractive apt" if auto else "apt"
         if osversion.get_version() == "16.04":
             install_tool = "apt"
 
@@ -1103,7 +1105,7 @@ class Tool(BaseTool):
         # apt broken error
         if cmd_result[0] != 0:
             if FileUtils.check_result(cmd_result, ["--fix-broken install"]):
-                CmdTask("sudo apt --fix-broken install -y").run()
+                CmdTask("sudo {} --fix-broken install -y".format(install_tool_apt)).run()
                 # rosname 是 "foxy(ROS2)" 这种展示名, 包名要用 install_version 换算
                 if code == 2:
                     cmd_result = CmdTask(
