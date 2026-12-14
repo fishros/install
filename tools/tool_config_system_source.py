@@ -5,8 +5,8 @@ import time
 import urllib.error
 import urllib.request
 from .base import BaseTool
-from .base import PrintUtils,CmdTask,FileUtils,AptUtils,ChooseTask
-from .base import osversion, tr
+from .base import PrintUtils,CmdTask,FileUtils,ChooseTask
+from .base import osarch, osversion, tr
 from .base import run_tool_file
 from urllib.parse import urlparse
 
@@ -205,7 +205,7 @@ class Tool(BaseTool):
         while True:
             if step == 0:
                 dic = {1:"仅更换系统源",2:"更换系统源并清理第三方源"}
-                self.clean_code,result = ChooseTask(dic, "请选择换源方式,如果不知道选什么请选2").run()
+                self.clean_code,result = ChooseTask(dic, "推荐选1保留驱动和厂商源，选2会停用全部第三方源").run()
                 if self.clean_code == 0:
                     return BaseTool.BACK
                 step = 1
@@ -223,7 +223,7 @@ class Tool(BaseTool):
     def clean_old_source(self, auto=False):
         """备份旧的源配置: 改名备份而不是删除, 用户中途返回上一步时可以原样恢复"""
         if auto:
-            # 全自动模式: 只换系统源, 第三方源先保留, apt update 失败时再挪走(见 apply_source)
+            # 自动换源始终保留板卡厂商源及配套驱动依赖。
             code = 1
             self.source_method_code = 1
         else:
@@ -392,7 +392,7 @@ class Tool(BaseTool):
         return sources[0], template
 
     def replace_source(self,failed_sources=[]):
-        arch = AptUtils.getArch()
+        arch = osarch
         name = osversion.get_name()
         codename = osversion.get_codename()
         if name.find("ubuntu")>=0:
@@ -444,6 +444,9 @@ class Tool(BaseTool):
         在第一个问题选 [0] 时返回 BaseTool.BACK
         """
         self.current_source = None
+        if not osarch:
+            PrintUtils.print_error("系统架构未知，已取消换源")
+            return False
         self.failed_sources = []
         step = 0
         while True:
@@ -458,13 +461,12 @@ class Tool(BaseTool):
             self.restore_sources()
             step = 1
 
-        if not source:
-            PrintUtils.print_error("没有找到合适的镜像源,臣妾告退!")
-            return
-        self.current_source = source if result[0] == 0 else None
-        if result[0]==0:
-            PrintUtils.print_success("搞定了,不信你看,累死宝宝了，还不快去给小鱼点个赞~")
-            PrintUtils.print_info(result[1])
+        if not source or result[0] != 0:
+            self.restore_sources()
+            PrintUtils.print_warn("系统源更新失败，已恢复原配置。请检查 apt update 的报错及第三方源状态")
+            return False
+        self.current_source = source
+        PrintUtils.print_info(result[1])
         PrintUtils.print_success("镜像更新完成.....")
 
     def apply_source(self, auto=False):
@@ -476,12 +478,6 @@ class Tool(BaseTool):
         if source:
             PrintUtils.print_delay("替换镜像源完成，尝试进行更新....")
             result = CmdTask('sudo apt update',100).run()
-            # 全自动模式下保留了第三方源, 更新失败多半是它们的问题(密钥过期/源失效), 先挪走再试
-            if result[0] != 0 and auto:
-                backup_dir = self.backup_third_party_sources()
-                if backup_dir:
-                    PrintUtils.print_warn('更新失败, 已把可能有问题的第三方源备份到 {} 后重试'.format(backup_dir))
-                    result = CmdTask('sudo apt update',100).run()
             if result[0] != 0:
                 if getattr(self, 'source_method_code', 1) == 2:
                     PrintUtils.print_warn("您选择的源更新失败，请重新选择其他源")

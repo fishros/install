@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 import os
 import shutil
-from urllib.parse import urlparse
 from .base import BaseTool
 from .base import PrintUtils, AptUtils, ChooseTask, AdUtils, StatUtils
-from .base import osversion
+from .base import osarch, osversion
 from .base import run_tool_file
 from .tool_install_ros import RosVersions
 
@@ -45,15 +44,14 @@ class Tool(BaseTool):
         except Exception:
             return 100
 
-    def system_mirror_failed(self, source_tool):
-        """最后一次安装的报错里是否有当前系统镜像的下载失败"""
-        source = getattr(source_tool, "current_source", None)
+    def mirror_failed(self, source):
+        """同一站点可同时提供 Ubuntu 和 ROS。仅匹配下载失败行里的仓库路径。"""
         result = getattr(self.ros_tool, "last_install_result", None)
-        if not source or not result or len(result) < 3:
+        if not source or not result or len(result) < 3 or result[0] == 0:
             return False
-        host = urlparse(source).netloc
-        output = " ".join(str(line) for line in list(result[1]) + list(result[2]))
-        return host in output and ("Failed to fetch" in output or "无法下载" in output)
+        prefix = "://" + source.split("://", 1)[-1].rstrip("/") + "/"
+        return any(prefix in line and ("Failed to fetch" in line or "无法下载" in line)
+                   for line in list(result[1]) + list(result[2]))
 
     def show_plan(self, expect_version, desktop):
         ros_name = "适合本系统的ROS版本(添加软件源后自动确定)"
@@ -66,7 +64,7 @@ class Tool(BaseTool):
                 osversion.get_name().capitalize(),
                 osversion.get_version(),
                 osversion.get_codename(),
-                AptUtils.getArch(),
+                osarch,
             )
         )
         PrintUtils.print_info("全自动模式将依次完成以下步骤, 中途不需要再做选择:")
@@ -93,6 +91,9 @@ class Tool(BaseTool):
             PrintUtils.print_info("  输入: ros2 topic list   (能列出 /rosout 等话题就说明正常)")
 
     def run(self):
+        if not osarch:
+            PrintUtils.print_error("未识别到软件包架构，已停止自动安装，未修改软件源")
+            return False
         self.ros_tool = run_tool_file("tools.tool_install_ros", authorun=False)
         if not self.ros_tool.support_install():
             return False
@@ -134,33 +135,41 @@ class Tool(BaseTool):
 
         self.ros_tool.add_key()
         if not self.ros_tool.add_source(auto=True):
+            PrintUtils.print_error("未能获取 {} / {} 的 ROS 软件包，请检查网络和该架构的二进制包支持情况".format(codename, osarch))
             StatUtils.report_ros_result("novice", False)
             return False
 
-        dic_base = AptUtils.search_package("ros-base", "ros-[A-Za-z]+-ros-base", "ros-", "-base")
+        dic_base = self.ros_tool.native_ros_packages()
         if not dic_base:
-            PrintUtils.print_error("软件源里没有找到可安装的ROS, 请携带 /tmp/fishros_install.log 到鱼香社区反馈")
+            PrintUtils.print_error("软件源里没有找到适用于 {} 的 ROS 包，已停止安装".format(osarch))
             StatUtils.report_ros_result("novice", False)
             return False
         version = self.pick_version(codename, list(dic_base.keys()))
         if expect and version != expect:
             PrintUtils.print_warn("推荐的 {} 当前无法安装, 改为安装 {}".format(expect, version))
+        if desktop and not self.ros_tool.has_native_candidate(RosVersions.get_desktop_version(version)):
+            PrintUtils.print_warn("当前软件源没有 {} 架构的桌面版，改装已确认可用的基础版".format(osarch))
+            desktop = False
         PrintUtils.print_success(
-            "开始安装 {} {}, 请耐心等待...".format(
-                RosVersions.get_version_string(version), "桌面版" if desktop else "基础版"
+            "开始安装 {} {} ({}), 请耐心等待...".format(
+                RosVersions.get_version_string(version), "桌面版" if desktop else "基础版", osarch
             )
         )
 
         install_code = 1 if desktop else 2
-        self.ros_tool.install_ros_packages(version, install_code, dic_base)
-        for retry in range(2):
-            if self.ros_tool.install_success(version) or not self.system_mirror_failed(source_tool):
+        for attempt in range(3):
+            self.ros_tool.install_ros_packages(version, install_code, dic_base, auto=True)
+            if self.ros_tool.install_success(version) or attempt == 2:
+                break
+            failed = next((url for url in self.ros_tool.ros_mirrors if self.mirror_failed(url)), None)
+            if failed and self.ros_tool.retry_official_source(failed, version, install_code):
+                continue
+            if not self.mirror_failed(source_tool.current_source):
                 break
             new_source = source_tool.switch_to_next_source()
             if not new_source:
                 break
             PrintUtils.print_warn("系统镜像下载中途失败, 已自动换用 {} 继续安装(已下载的包不会重复下载)".format(new_source))
-            self.ros_tool.install_ros_packages(version, install_code, dic_base)
         self.ros_tool.config_env_and_tip(version)
         StatUtils.report_ros_result("novice", self.ros_tool.install_success(version))
         if self.ros_tool.install_success(version):
@@ -168,7 +177,7 @@ class Tool(BaseTool):
         self.print_summary(source_tool, expect, version, desktop)
         if self.ros_tool.install_success(version):
             AdUtils.show("ros_installed")
-        return True
+        return self.ros_tool.install_success(version)
 
     def print_summary(self, source_tool, expect, version, desktop):
         """小白模式装完后列出帮用户选了什么; 没装成功时也列出来, 方便反馈问题时对照排查"""
@@ -191,15 +200,15 @@ class Tool(BaseTool):
             PrintUtils.print_info("  系统软件源: 自动更换失败, 保留了原来的系统源")
 
         mirrors = getattr(self.ros_tool, "ros_mirrors", None)
-        PrintUtils.print_info("  ROS软件源:  {} (测速最快, 且确认包能下载)".format(", ".join(mirrors) if mirrors else "添加失败"))
+        PrintUtils.print_info("  ROS软件源:  {}".format(", ".join(mirrors) if mirrors else "添加失败"))
         key = getattr(self.ros_tool, "key_source", None)
         PrintUtils.print_info("  ROS公钥:    {}".format("来自 {}, 已核对官方指纹".format(key) if key else "已通过备用方式导入"))
 
         reason = "{} {} 对应的推荐版本".format(osversion.get_name().capitalize(), osversion.get_version())
         if expect and version != expect:
             reason = "推荐的 {} 当前无法安装, 改装了它".format(expect)
-        kind = "桌面版(带小乌龟、RViz 等图形工具)" if desktop else "基础版(磁盘剩余不足 {}GB, 没装图形工具)".format(min_free_gb_for_desktop)
-        PrintUtils.print_info("  ROS版本:    {} {}, {}".format(RosVersions.get_version_string(version), kind, reason))
+        kind = "桌面版(带小乌龟、RViz 等图形工具)" if desktop else "基础版(不含图形工具)"
+        PrintUtils.print_info("  ROS版本:    {} {} ({}), {}".format(RosVersions.get_version_string(version), kind, osarch, reason))
 
         PrintUtils.print_info("  常用功能包: 没有安装. 做 FishBot 等导航、建图项目时, 重新运行一键安装选菜单 [22] 安装")
         PrintUtils.print_info("              (导航 Nav2、建图 slam_toolbox/Cartographer、键盘/手柄遥控等)")

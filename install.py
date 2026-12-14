@@ -2,6 +2,7 @@
 import os
 import importlib
 import subprocess
+import sys
 
 url_prefix = os.environ.get("FISHROS_URL", "http://mirror.fishros.com/install/")
 base_url = os.path.join(url_prefix, "tools/base.py")
@@ -187,11 +188,11 @@ for tool_id, tool_info in tools.items():
 # 清理空目录，避免展示无工具分类
 tool_categories = {k: v for k, v in tool_categories.items() if v}
 
-tracking = None
+tracing = None
 
 
 def main():
-    os.system("mkdir -p /tmp/fishinstall/tools/translation/assets")
+    os.system("mkdir -p /tmp/fishinstall/tools/translation")
     url_prefix = os.environ.get("FISHROS_URL", "http://mirror.fishros.com/install/")
     if url_prefix:
         # 静默下载, 只在失败时提示, 免得进菜单前刷一屏 wget 进度
@@ -202,6 +203,7 @@ def main():
                 )
             ):
                 print("下载失败, 请检查网络后重试: {}".format(url))
+                return False
 
     from tools.base import (
         CmdTask,
@@ -235,24 +237,14 @@ def main():
         stderr=subprocess.DEVNULL,
     )
 
-    PrintUtils.print_success(tr.tr("已为您切换语言至当前所在国家语言:") + tr.lang)
-    # 只有使用官方镜像站时才切到 GitHub; 自建服务器(FISHROS_URL 指向别处)测试时保持原地址
-    if tr.country != "CN" and "mirror.fishros.com" in url_prefix:
-        PrintUtils.print_success(
-            tr.tr(
-                "检测到当前不在CN,切换服务地址为:https://raw.githubusercontent.com/fishros/install/master/"
-            )
-        )
-        url_prefix = "https://raw.githubusercontent.com/fishros/install/master/"
-
     # check base config
     if not encoding_utf8:
-        print("Your system encoding not support ,will install some packgaes..")
+        print("当前系统不支持 UTF-8，正在安装语言包…")
         CmdTask("sudo apt-get install language-pack-zh-hans -y", 0).run()
         CmdTask("sudo apt-get install apt-transport-https -y", 0).run()
         FileUtils.append("/etc/profile", 'export LANG="zh_CN.UTF-8"')
-        print("Finish! Please Try Again!")
-        print("Solutions: https://fishros.org.cn/forum/topic/24 ")
+        print("已处理，请重新运行安装命令。")
+        print("解决方法：https://fishros.org.cn/forum/topic/24 ")
         return False
     PrintUtils.print_success(tr.tr("基础检查通过..."))
     # 把系统和架构打出来: 用户发截图求助时一眼能看到是什么系统(dpkg 查到的架构原来会被进度行盖掉)
@@ -299,8 +291,9 @@ def main():
             )
             break
         StatUtils.report("menu:{}".format(code))
-        if url_prefix:
-            download_tools(code, tools, url_prefix)
+        if url_prefix and not download_tools(code, tools, url_prefix):
+            AdUtils.mark_failed()
+            continue
         ChooseTask.last_back = False
         ret = run_tool_file(tools[code]["tool"].replace("/", "."))
         # 在工具里选了 [0] 返回上一步退出来的, 回到主菜单重新选
@@ -327,11 +320,10 @@ def main():
 def ensure_utf8():
     """
     终端编码不是 UTF-8(LANG 没设置、GBK 等)时, 打印中文会出错. 原来的做法是装中文语言包后让用户重跑,
-    但语言包没生效时就会一直提示 Finish! Please Try Again!(社区帖 24).
+    但语言包没生效时会反复提示重新运行(社区帖 24).
     改为直接用系统自带的 C.UTF-8 重新启动自己; 重启后仍不是 UTF-8 才走原来的语言包流程
     """
     import locale
-    import sys
 
     if "UTF" in locale.getpreferredencoding().upper() or os.environ.get("FISHROS_UTF8_RESTARTED"):
         return
@@ -361,6 +353,8 @@ if __name__ == "__main__":
         print("```")
         print("本次运行详细日志文件已保存至 /tmp/fishros_install.log")
 
+    if tracing is None:
+        sys.exit(1)
     try:
         with open("/tmp/fishros_install.log", "w", encoding="utf-8") as f:
             for exec in run_exc:

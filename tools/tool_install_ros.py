@@ -3,7 +3,7 @@ import os
 import re
 from .base import BaseTool
 from .base import PrintUtils, CmdTask, FileUtils, AptUtils, ChooseTask, AdUtils, StatUtils
-from .base import osversion
+from .base import osarch, osversion
 from .base import run_tool_file
 from .base import tr
 
@@ -502,7 +502,7 @@ class Tool(BaseTool):
         self.type = BaseTool.TYPE_INSTALL
         self.author = "小鱼"
 
-    def get_mirror_by_code(self, code, arch="amd64", first_choose="tsinghua", excluded=None):
+    def get_mirror_by_code(self, code, arch, first_choose="tsinghua", excluded=None):
         """
         获取镜像通过系统版本号
         excluded: {"ROS1": set(), "ROS2": set()} 已确认不可用的镜像, 跳过
@@ -621,7 +621,7 @@ class Tool(BaseTool):
         stale = {}
         for distro_name in set(ros_pkg.values()):
             # get_all_instsll_ros_pkgs 返回的是 "foxy" 这样的版本名, 换成真实包名
-            pkg = "ros-{}-ros-base".format(distro_name)
+            pkg = "ros-{}-ros-base:{}".format(distro_name, osarch)
             result = CmdTask(
                 "apt-get download --print-uris {} 2>/dev/null | head -n 1".format(pkg), 20
             ).run()
@@ -669,8 +669,8 @@ class Tool(BaseTool):
         检查并添加ROS系统源
         auto: 全自动模式, 不询问用户, 按测速顺序自动尝试, 失败自动换下一个
         """
-        arch = AptUtils.getArch()
-        if arch == None:
+        arch = osarch
+        if not arch:
             return False
         codename = osversion.get_codename()
 
@@ -860,12 +860,28 @@ class Tool(BaseTool):
         tool = run_tool_file("tools.tool_config_system_source", authorun=False)
         return tool.ask_change_before_install()
 
+    @staticmethod
+    def has_native_candidate(package):
+        # 多架构系统上 apt search 还会返回外来架构的包，必须核对本机候选版本。
+        result = CmdTask("LC_ALL=C apt-cache policy {}:{}".format(package, osarch), 20).run()
+        return result[0] == 0 and any(
+            re.match(r"^\s*Candidate:\s+[0-9]", line) for line in result[1]
+        )
+
+    def native_ros_packages(self):
+        result = CmdTask("apt-cache search --names-only '^ros-[a-z]+-ros-base$'", 20).run()
+        packages = {}
+        if result[0] == 0:
+            for line in result[1]:
+                match = re.match(r"^(ros-([a-z]+)-ros-base)(?:\s|:)", line)
+                if match and match[2] not in packages and self.has_native_candidate(match[1]):
+                    packages[match[2]] = match[1]
+        return packages
+
     def get_all_instsll_ros_pkgs(self):
         AptUtils.checkapt()
-        dic_base = AptUtils.search_package(
-            "ros-base", "ros-[A-Za-z]+-ros-base", "ros-", "-base"
-        )
-        if dic_base == None:
+        dic_base = self.native_ros_packages()
+        if not dic_base:
             return None
         ros_name = {}
         for a in dic_base.keys():
@@ -875,6 +891,13 @@ class Tool(BaseTool):
         return ros_name
 
     def support_install(self):
+        if (osversion.get_name().lower() == "debian" and osarch == "amd64"
+                and osversion.get_codename() in ("bookworm", "trixie")):
+            PrintUtils.print_error(
+                "Debian 12/13 的 amd64 仓库目前没有 ROS 基础版二进制包，未更换软件源。"
+                "可以使用菜单 [11] 的 Docker 版，或在 Ubuntu 22.04/24.04 安装 ROS 2。"
+            )
+            return False
         # check support
         if (osversion.get_codename() not in ros_dist_dic.keys()) and (
             osversion.get_codename() not in ros2_dist_dic.keys()
@@ -907,10 +930,8 @@ class Tool(BaseTool):
         """
         选择 ROS 版本. 返回 (版本名, dic_base); 选 [0] 返回 BaseTool.BACK; 软件源里搜不到 ROS 时返回 None
         """
-        dic_base = AptUtils.search_package(
-            "ros-base", "ros-[A-Za-z]+-ros-base", "ros-", "-base"
-        )
-        if dic_base == None:
+        dic_base = self.native_ros_packages()
+        if not dic_base:
             return None
 
         ros_name = {}
@@ -939,17 +960,38 @@ class Tool(BaseTool):
         ).run()
         return BaseTool.BACK if code == 0 else code
 
-    def install_ros_packages(self, install_version, code, dic_base):
+    def retry_official_source(self, failed, version, code):
+        """仅替换出错的 ROS 源。官方源更新失败或不提供目标包时恢复原配置。"""
+        family = RosVersions.get_version(version).version
+        official = ros_mirror_dic["packages.ros"][family]
+        if failed == official or failed not in [m.get(family) for m in ros_mirror_dic.values()]:
+            return False
+        old = self.ros_mirrors
+        new = [official if url == failed else url for url in old]
+        package = RosVersions.get_desktop_version(version) if code == 1 else "ros-{}-ros-base".format(version)
+        codename = osversion.get_codename()
+        PrintUtils.print_warn("ROS 镜像下载失败，尝试官方源 {}".format(official))
+        self.write_ros_source(osarch, codename, new)
+        if CmdTask("sudo apt update", 100).run()[0] == 0 and self.has_native_candidate(package):
+            return True
+        self.write_ros_source(osarch, codename, old)
+        CmdTask("sudo apt update", 100).run()
+        PrintUtils.print_warn("官方源不可用，已恢复之前的 ROS 源")
+        return False
+
+    def install_ros_packages(self, install_version, code, dic_base, auto=False):
         """
         安装指定版本的ROS, 自定义模式和全自动模式共用
         install_version: 版本名, 如 humble; code: 1 桌面版, 2 基础版; dic_base: 版本名 -> ros-base 包名
         """
+        package = dic_base[install_version] if code == 2 else RosVersions.get_desktop_version(install_version)
+        target = "{}:{}".format(package, osarch)
         install_tool = "aptitude"
         install_tool_apt = "apt"
         if osversion.get_version() == "16.04":
             install_tool = "apt"
 
-        if install_tool == "aptitude":
+        if not auto and install_tool == "aptitude":
             AptUtils.install_pkg("aptitude")
         AdUtils.show("installing")
 
@@ -958,19 +1000,19 @@ class Tool(BaseTool):
             # 第一次尝试
             cmd_result = CmdTask(
                 "sudo {} install  {} -y".format(
-                    install_tool_apt, dic_base[install_version]
+                    install_tool_apt, target
                 ),
                 300,
                 os_command=True,
             ).run()
             cmd_result = CmdTask(
                 "sudo {} install  {} -y".format(
-                    install_tool_apt, dic_base[install_version]
+                    install_tool_apt, target
                 ),
                 300,
                 os_command=False,
             ).run()
-            if FileUtils.check_result(
+            if not auto and FileUtils.check_result(
                 cmd_result,
                 ["未满足的依赖关系", "unmet dependencies", "but it is not installable"],
             ):
@@ -986,14 +1028,14 @@ class Tool(BaseTool):
                 input("确认了解情况，请输入回车继续安装")
                 cmd_result = CmdTask(
                     "sudo {} install   {} ".format(
-                        install_tool, dic_base[install_version]
+                        install_tool, target
                     ),
                     300,
                     os_command=True,
                 ).run()
                 cmd_result = CmdTask(
                     "sudo {} install   {} -y".format(
-                        install_tool, dic_base[install_version]
+                        install_tool, target
                     ),
                     300,
                     os_command=False,
@@ -1003,19 +1045,19 @@ class Tool(BaseTool):
         elif code == 1:
             cmd_result = CmdTask(
                 "sudo {} install   {} -y".format(
-                    install_tool_apt, RosVersions.get_desktop_version(install_version)
+                    install_tool_apt, target
                 ),
                 300,
                 os_command=True,
             ).run()
             cmd_result = CmdTask(
                 "sudo {} install   {} -y".format(
-                    install_tool_apt, RosVersions.get_desktop_version(install_version)
+                    install_tool_apt, target
                 ),
                 300,
                 os_command=False,
             ).run()
-            if FileUtils.check_result(
+            if not auto and FileUtils.check_result(
                 cmd_result,
                 ["未满足的依赖关系", "unmet dependencies", "but it is not installable"],
             ):
@@ -1025,7 +1067,7 @@ class Tool(BaseTool):
                 )
                 PrintUtils.print_delay(
                     "请注意我，检测你在安装过程中出现依赖问题，请在稍后输入n,再选择y,即可解决（若无法解决，清在稍后手动运行命令: sudo aptitude install {})".format(
-                        RosVersions.get_desktop_version(install_version)
+                        target
                     )
                 )
                 import time
@@ -1033,14 +1075,14 @@ class Tool(BaseTool):
                 input("确认了解情况，请输入回车继续安装")
                 cmd_result = CmdTask(
                     "sudo {} install   {}".format(
-                        install_tool, RosVersions.get_desktop_version(install_version)
+                        install_tool, target
                     ),
                     300,
                     os_command=True,
                 ).run()
                 cmd_result = CmdTask(
                     "sudo {} install   {} -y".format(
-                        install_tool, RosVersions.get_desktop_version(install_version)
+                        install_tool, target
                     ),
                     300,
                     os_command=False,
@@ -1052,11 +1094,6 @@ class Tool(BaseTool):
         ):
             PrintUtils.print_warn("部分软件包下载失败, 刷新软件源后重试一次...")
             CmdTask("sudo apt update", 100).run()
-            target = (
-                dic_base[install_version]
-                if code == 2
-                else RosVersions.get_desktop_version(install_version)
-            )
             cmd_result = CmdTask(
                 "sudo {} install --fix-missing {} -y".format(install_tool_apt, target),
                 300,
@@ -1071,7 +1108,7 @@ class Tool(BaseTool):
                 if code == 2:
                     cmd_result = CmdTask(
                         "sudo {} install   {} -y".format(
-                            install_tool_apt, dic_base[install_version]
+                            install_tool_apt, target
                         ),
                         300,
                         os_command=False,
@@ -1080,15 +1117,13 @@ class Tool(BaseTool):
                     cmd_result = CmdTask(
                         "sudo {} install   {} -y".format(
                             install_tool_apt,
-                            RosVersions.get_desktop_version(install_version),
+                            target,
                         ),
                         300,
                         os_command=False,
                     ).run()
 
-        if cmd_result[0] != 0 and FileUtils.check_result(
-            cmd_result, [r"404\s+Not Found"]
-        ):
+        if not auto and cmd_result[0] != 0 and FileUtils.check_result(cmd_result, [r"404\s+Not Found"]):
             PrintUtils.print_warn(
                 "安装过程中出现 404, 说明当前ROS镜像源缺包, 请重新运行一键安装并换一个ROS镜像源(阿里云或ROS官方源)"
             )
@@ -1096,7 +1131,10 @@ class Tool(BaseTool):
         self.last_install_result = cmd_result
 
         # 安装额外的依赖
-        RosVersions.install_depend(install_version)
+        if cmd_result[0] == 0:
+            RosVersions.install_depend(install_version)
+        elif auto and FileUtils.check_result(cmd_result, ["未满足的依赖", "unmet dependencies", "not installable"]):
+            PrintUtils.print_error("依赖版本冲突，请核对板卡厂商源和已安装的驱动版本。详细日志在 /tmp/fishros_install.log")
 
         return install_version
 
