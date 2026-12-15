@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
+import ast
 from calendar import c
 import os
 import re
 import sys
 import time
+import shlex
 import subprocess
 import shutil
 import importlib
@@ -22,7 +24,7 @@ try:
 
     have_yaml_module = True
 except:
-    print("WARN:No Yaml Module!")
+    print("警告：未安装 YAML 模块")
 
 encoding = locale.getpreferredencoding()
 # Python 3.11+ 在 C/POSIX 区域设置下自动切到 UTF-8 时返回的是小写 "utf-8", 要忽略大小写判断,
@@ -896,6 +898,8 @@ class Tracking:
 
 
 class PrintUtils:
+    RECOMMENDED = "\033[1;93m"
+
     @staticmethod
     def print_delay(data, delay=0.03, end="\n"):
         PrintUtils.print_text("\033[37m", end="")
@@ -1111,15 +1115,15 @@ class CmdTask(Task):
         self.getlog(log_callback)
         code = self.sub.returncode
 
-        msg = "code:{}".format(code)
+        msg = "退出码 {}".format(code)
         if code == 0:
-            msg = "success"
+            msg = "成功"
         self.ret_code = code
 
         if code == 0:
-            self.bar.finsh("CMD Result:{}".format(msg), "\033[37m")
+            self.bar.finsh("命令结果：{}".format(msg), "\033[37m")
         else:
-            self.bar.finsh("CMD Result:{}".format(msg), "\033[31m")
+            self.bar.finsh("命令结果：{}".format(msg), "\033[31m")
 
         self.ret_out = out
         self.ret_err = err
@@ -1157,7 +1161,7 @@ class CmdTask(Task):
             os.system(self.command)
 
     def run(self):
-        PrintUtils.print_info("\033[32mRun CMD Task:[{}]".format(self.command))
+        PrintUtils.print_info("\033[32m正在执行命令：[{}]".format(self.command))
         if self.os_command:
             return self.run_os_command()
         return self.run_command()
@@ -1223,7 +1227,7 @@ class ChooseTask(Task):
         return choose, dic[choose]
 
     def run(self):
-        PrintUtils.print_delay(tr.tr("RUN Choose Task:[请输入括号内的数字]"))
+        PrintUtils.print_delay(tr.tr("请选择括号内的数字"))
         PrintUtils.print_delay(self.tips, 0.001)
         return ChooseTask.__choose(self.dic, self.tips, self.array)
 
@@ -1252,7 +1256,7 @@ class ChooseWithCategoriesTask(Task):
                 item = "  [{:>2}]:{}".format(tool_id, tr.tr(tools_list[tool_id]["tip"]))
                 if tools_list[tool_id].get("highlight"):
                     # 推荐项用加粗的亮黄色, 一眼就能看到
-                    item = "\033[1;93m{}\033[0m".format(item)
+                    item = PrintUtils.RECOMMENDED + item + "\033[0m"
                 PrintUtils.print_delay(item, 0.005)
                 tool_ids.append(tool_id)
             print()
@@ -1289,7 +1293,7 @@ class ChooseWithCategoriesTask(Task):
         return choose_id, ""
 
     def run(self):
-        PrintUtils.print_delay(tr.tr("RUN Choose Task:[请输入括号内的数字]"))
+        PrintUtils.print_delay(tr.tr("请选择括号内的数字"))
         PrintUtils.print_delay(self.tips, 0.001)
         return ChooseWithCategoriesTask.__choose(
             self.dic, self.tips, self.array, self.categories
@@ -1721,14 +1725,13 @@ class AptUtils:
 
     @staticmethod
     def getArch():
+        # 64 位内核也可能运行 32 位用户空间，安装包架构以 dpkg 为准。
         result = CmdTask("dpkg --print-architecture", 2).run()
-        arc = result[1][0].strip("\n")
-        if arc == "armhf":
-            arc = "arm64"
-        if result[0] == 0:
-            return arc
-        PrintUtils.print_error(tr.tr("小鱼提示:自动获取系统架构失败...请手动选择"))
-        # @TODO 提供架构选项 amd64,i386,arm
+        if result[0] == 0 and result[1]:
+            arch = result[1][0].strip()
+            if re.fullmatch(r"[a-z0-9][a-z0-9-]*", arch):
+                return arch
+        PrintUtils.print_error("无法识别系统软件包架构，请检查 dpkg --print-architecture 的输出")
         return None
 
     @staticmethod
@@ -1862,9 +1865,9 @@ class AdUtils:
     """
     一键安装里的推广信息. 内容从官网接口 /api/install/ads 读取(官网后台「一键安装」页可改商品链接、QQ 群等),
     读不到时用下面的内置内容. 按场景展示, 每个场景一次运行只展示一次; 安装失败后不再展示商品推广.
-    接口返回格式: {"scenes": {"场景名": {"title": 标题, "lines": [...], "lines_en": [...], "shop": true}}}
+    接口返回格式: {"scenes": {"场景名": {"title": 标题, "lines": [...], "shop": true}}}
     10-28 导师定不放二维码(终端里画出来太大), 只放链接, 链接用淡蓝色加下划线, 和前后文字区分开
-    测试时可用环境变量 FISHROS_API_URL 指向别的官网地址, 默认 http://fishros.com/api
+    测试时可用环境变量 FISHROS_API_URL 指向别的官网地址, 默认 https://fishros.com/api
     """
 
     shop_url = "https://item.taobao.com/item.htm?abbucket=0&id=1083795293714"
@@ -1912,10 +1915,6 @@ class AdUtils:
                 mp_line,
                 "如在使用过程中遇到问题，请打开：https://fishros.org.cn/forum 进行反馈",
             ],
-            "lines_en": [
-                "Welcome to join the robot learning exchange QQ group (In Chinese): 438144612",
-                "If you encounter any problems, please visit https://fishros.org.cn/forum for feedback",
-            ],
         },
     }
     scenes = None
@@ -1926,7 +1925,10 @@ class AdUtils:
 
     @staticmethod
     def api_url(path):
-        return os.environ.get("FISHROS_API_URL", "http://fishros.com/api").rstrip("/") + path
+        # 测试服的统计可单独指向测试库，文案仍跟随官网后台。
+        if path.startswith("/install/stat") and os.environ.get("FISHROS_STAT_URL"):
+            return os.environ["FISHROS_STAT_URL"].rstrip("/") + path
+        return os.environ.get("FISHROS_API_URL", "https://fishros.com/api").rstrip("/") + path
 
     @classmethod
     def load(cls):
@@ -1974,21 +1976,25 @@ class AdUtils:
                 return
             if scene == "finish_shop" and any(cls.load().get(s, {}).get("shop") for s in cls.shown_scenes):
                 return
-        # 推广内容是中文的, 英文界面只展示提供了英文的场景
-        chinese = tr is None or getattr(tr, "lang", "zh_CN") == "zh_CN"
-        lines = ad.get("lines", []) if chinese else ad.get("lines_en", [])
+        lines = ad.get("lines", [])
         if not lines:
             return
         cls.shown_scenes.add(scene)
         if ad.get("title"):
-            PrintUtils.print_success("-" * 20 + " {} ".format(ad["title"]) + "-" * 20)
+            cls.print_line("-" * 20 + " {} ".format(ad["title"]) + "-" * 20)
         for line in lines:
-            PrintUtils.print_success(cls.color_links(line))
+            cls.print_line(line)
 
     @staticmethod
-    def color_links(line):
-        # 链接改成淡蓝色(256 色里的 117)加下划线, 链接后面的文字恢复成 print_success 的绿色
-        return re.sub(r"(https?://[^\s，。]+)", "\033[4;38;5;117m\\1\033[0;32m", line)
+    def print_line(line):
+        # 官网只需保存普通文本，链接结束后恢复与推荐菜单相同的亮黄色。
+        yellow = PrintUtils.RECOMMENDED
+        line = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", line)
+        def link(match):
+            url = match.group().rstrip(".,;!?")
+            return "\033[4;38;5;117m" + url + "\033[0m" + yellow + match.group()[len(url):]
+        line = re.sub(r"""https?://[^\s<>"'，。！？；：、（）【】「」《》“”\u4e00-\u9fff]+""", link, line, flags=re.I)
+        PrintUtils.print_text(yellow + line + "\033[0m")
 
 
 class StatUtils:
@@ -2099,33 +2105,45 @@ def run_tool_file(file, authorun=True):
     return tool
 
 
+def download_tool(url, path):
+    """下载不完整、错误页或缺少 Tool 的文件不能进入导入路径。"""
+    part = path + ".part"
+    try:
+        for attempt in range(2):
+            command = "wget -T 15 -t 2 --no-check-certificate -O {} {}".format(
+                shlex.quote(part), shlex.quote(url))
+            result = CmdTask(command).run()
+            if result[0] == 0:
+                try:
+                    with open(part, "rb") as f:
+                        tree = ast.parse(f.read(), filename=path)
+                    if any(isinstance(node, ast.ClassDef) and node.name == "Tool" for node in tree.body):
+                        os.replace(part, path)
+                        return True
+                except (OSError, SyntaxError, ValueError) as exc:
+                    PrintUtils.print_warn("工具文件校验失败：{}".format(exc))
+            if attempt == 0:
+                PrintUtils.print_warn("工具下载失败或内容不完整，正在重试：{}".format(url))
+        PrintUtils.print_error("无法加载工具，请检查网络后重试：{}".format(url))
+        return False
+    finally:
+        if os.path.isfile(part):
+            os.remove(part)
+
+
 def run_tool_url(url, url_prefix):
-    CmdTask(
-        "wget {} -O /tmp/fishinstall/tools/{} -T 15 -t 3 --no-check-certificate".format(
-            url, url[url.rfind("/") + 1 :]
-        )
-    ).run()
-    run_tool_file(url.replace(url_prefix, "").replace("/", "."))
+    if download_tool(url, "/tmp/fishinstall/tools/" + os.path.basename(url)):
+        return run_tool_file(url.replace(url_prefix, "").replace("/", "."))
+    return False
 
 
 def download_tools(id, tools, url_prefix):
-    # download tool
-    url = tools[id]["tool"]
-    url = os.path.join(url_prefix, url)
-    CmdTask(
-        "wget {} -O /tmp/fishinstall/tools/{} -T 15 -t 3 --no-check-certificate".format(
-            url, url[url.rfind("/") + 1 :]
-        )
-    ).run()
-    # download dep
-    for dep in tools[id]["dep"]:
-        url = tools[dep]["tool"]
-        url = os.path.join(url_prefix, url)
-        CmdTask(
-            "wget {} -O /tmp/fishinstall/tools/{} -T 15 -t 3 --no-check-certificate".format(
-                url, url[url.rfind("/") + 1 :]
-            )
-        ).run()
+    for tool_id in [id] + tools[id]["dep"]:
+        name = tools[tool_id]["tool"]
+        url = os.path.join(url_prefix, name)
+        if not download_tool(url, os.path.join("/tmp/fishinstall", name)):
+            return False
+    return True
 
 
 osarch = AptUtils.getArch()
